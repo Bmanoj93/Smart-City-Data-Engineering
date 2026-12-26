@@ -1,4 +1,4 @@
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from datetime import datetime
@@ -13,30 +13,40 @@ from databricks import sql
 
 try:
     from .auth import (
+        approve_user,
         authenticate_user,
         create_access_token,
         create_approved_user,
         get_current_user,
         init_user_db,
         list_all_users,
-        require_admin,
+        register_pending_user,
+        reject_user,
         require_owner,
+        require_pipeline_trigger_access,
         reset_user_password,
+        set_pipeline_trigger_access,
         set_user_active_status,
     )
+    from .email_service import send_registration_notification
 except ImportError:
     from auth import (
+        approve_user,
         authenticate_user,
         create_access_token,
         create_approved_user,
         get_current_user,
         init_user_db,
         list_all_users,
-        require_admin,
+        register_pending_user,
+        reject_user,
         require_owner,
+        require_pipeline_trigger_access,
         reset_user_password,
+        set_pipeline_trigger_access,
         set_user_active_status,
     )
+    from email_service import send_registration_notification
 
 app = FastAPI(
     title="Smart City Data Platform",
@@ -111,17 +121,57 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class RegisterRequest(BaseModel):
+    full_name: str
+    email: str
+    password: str
+
+
 class CreateUserRequest(BaseModel):
     email: str
     temporary_password: str
+    full_name: str = ""
 
 
 class UpdateUserStatusRequest(BaseModel):
     is_approved: bool
 
 
+class UpdatePipelineAccessRequest(BaseModel):
+    can_trigger_pipeline: bool
+
+
 class ResetPasswordRequest(BaseModel):
     temporary_password: str
+
+
+@app.post("/auth/register", status_code=201)
+def register(payload: RegisterRequest, background_tasks: BackgroundTasks):
+    """
+    Public registration endpoint. Always creates a PENDING account with
+    role='user' and notifies the project owner by email. Never auto-approves.
+    """
+    user = register_pending_user(
+        full_name=payload.full_name,
+        email=payload.email,
+        password=payload.password,
+    )
+    background_tasks.add_task(
+        send_registration_notification,
+        user["full_name"],
+        user["email"],
+    )
+    return {
+        "status": "pending_approval",
+        "message": "Your access request has been submitted and is pending project owner approval.",
+        "user": {
+            "id": user["id"],
+            "full_name": user["full_name"],
+            "email": user["email"],
+            "role": user["role"],
+            "approval_status": user["approval_status"],
+        },
+    }
 
 
 @app.post("/auth/login")
@@ -154,8 +204,34 @@ def admin_create_user(payload: CreateUserRequest, _owner: dict = Depends(require
         email=payload.email,
         temporary_password=payload.temporary_password,
         is_owner=False,
+        full_name=payload.full_name or None,
     )
     return {"status": "created", "user": user}
+
+
+@app.post("/admin/users/{user_id}/approve")
+def admin_approve_user(user_id: int, _owner: dict = Depends(require_owner)):
+    user = approve_user(user_id=user_id)
+    return {"status": "approved", "user": user}
+
+
+@app.post("/admin/users/{user_id}/reject")
+def admin_reject_user(user_id: int, _owner: dict = Depends(require_owner)):
+    user = reject_user(user_id=user_id)
+    return {"status": "rejected", "user": user}
+
+
+@app.patch("/admin/users/{user_id}/pipeline-access")
+def admin_update_pipeline_access(
+    user_id: int,
+    payload: UpdatePipelineAccessRequest,
+    _owner: dict = Depends(require_owner),
+):
+    user = set_pipeline_trigger_access(
+        user_id=user_id,
+        enabled=payload.can_trigger_pipeline,
+    )
+    return {"status": "updated", "user": user}
 
 
 @app.patch("/admin/users/{user_id}/status")
@@ -872,7 +948,7 @@ def get_latest_pipeline_run():
 
 
 @app.post("/pipeline/trigger")
-def trigger_pipeline(current_user: dict = Depends(require_admin)):
+def trigger_pipeline(current_user: dict = Depends(require_pipeline_trigger_access)):
     base_url, auth = _get_airflow_api_config()
     try:
         # Prevent accidental duplicate runs if one is already queued or running

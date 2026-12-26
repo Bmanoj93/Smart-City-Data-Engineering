@@ -12,7 +12,7 @@ import {
   Workflow,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { fetchLatestPipelineRun, triggerPipeline } from '../services/api';
+import { fetchPipelineRuns, triggerPipeline } from '../services/api';
 import Loading from './Loading';
 import ErrorMessage from './ErrorMessage';
 
@@ -85,6 +85,14 @@ function formatShortTimestamp(iso) {
   });
 }
 
+function formatDuration(seconds) {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return '—';
+  if (seconds < 60) return `${seconds}s`;
+  const mins = Math.floor(seconds / 60);
+  const secs = seconds % 60;
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
 export function PipelineStatus({
   pipelineStatus,
   backendOnline,
@@ -93,11 +101,13 @@ export function PipelineStatus({
   onRetry,
   onPipelineComplete,
 }) {
-  const { isAuthenticated, isAdmin, openAuthModal, logout } = useAuth();
+  const { isAuthenticated, canTriggerPipeline, openAuthModal, logout } = useAuth();
   const services = pipelineStatus?.data?.services || {};
   const checkedAt = pipelineStatus?.data?.checked_at;
+  const cacheTtl = pipelineStatus?.data?.cache_ttl_seconds;
   const isLoading = pipelineStatus?.loading && !pipelineStatus?.data;
 
+  const [runHistory, setRunHistory] = useState([]);
   const [latestRun, setLatestRun] = useState(null);
   const [runError, setRunError] = useState(null);
   const [confirming, setConfirming] = useState(false);
@@ -106,10 +116,11 @@ export function PipelineStatus({
 
   const prevStateRef = useRef(null);
 
-  const loadLatestRun = useCallback(async () => {
+  const loadRunHistory = useCallback(async () => {
     try {
-      const res = await fetchLatestPipelineRun();
-      const nextRun = res?.run || null;
+      const res = await fetchPipelineRuns(10);
+      const runs = res?.runs || [];
+      const nextRun = runs[0] || null;
       const prevState = prevStateRef.current;
       const nextState = nextRun?.state || null;
 
@@ -126,28 +137,29 @@ export function PipelineStatus({
       }
 
       prevStateRef.current = nextState;
+      setRunHistory(runs);
       setLatestRun(nextRun);
       setRunError(null);
     } catch (err) {
-      setRunError(err?.message || 'Unable to load latest Airflow DAG run.');
+      setRunError(err?.message || 'Unable to load Airflow DAG run history.');
     }
   }, [onPipelineComplete]);
 
-  // Initial fetch of latest DAG run when backend is online
+  // Initial fetch of DAG run history when backend is online
   useEffect(() => {
     if (backendOnline) {
-      loadLatestRun();
+      loadRunHistory();
     }
-  }, [backendOnline, loadLatestRun]);
+  }, [backendOnline, loadRunHistory]);
 
   // Poll every 10 seconds while a DAG run is queued or running
   useEffect(() => {
     const isActive = latestRun?.state === 'queued' || latestRun?.state === 'running';
     if (!isActive || !backendOnline) return;
 
-    const timer = setInterval(loadLatestRun, 10000);
+    const timer = setInterval(loadRunHistory, 10000);
     return () => clearInterval(timer);
-  }, [latestRun?.state, backendOnline, loadLatestRun]);
+  }, [latestRun?.state, backendOnline, loadRunHistory]);
 
   const handleConfirmTrigger = async () => {
     setIsTriggering(true);
@@ -159,6 +171,7 @@ export function PipelineStatus({
       if (res?.run) {
         prevStateRef.current = res.run.state;
         setLatestRun(res.run);
+        setRunHistory((prev) => [res.run, ...prev].slice(0, 10));
       }
       setFeedback({
         type: 'success',
@@ -200,19 +213,29 @@ export function PipelineStatus({
           {checkedAt && (
             <span className="kpi-tag">
               Checked {formatShortTimestamp(checkedAt)}
+              {cacheTtl ? ` • Cache ${cacheTtl}s` : ''}
             </span>
           )}
 
-          {!isAuthenticated || !isAdmin ? (
+          {!isAuthenticated ? (
             <button
               type="button"
               className="auth-btn"
               onClick={openAuthModal}
-              title="Only approved admin accounts can trigger the Airflow pipeline"
+              title="Only the owner and one explicitly authorized member can trigger the Airflow pipeline"
             >
               <Lock size={14} />
               <span>Sign In to Run Pipeline</span>
             </button>
+          ) : !canTriggerPipeline ? (
+            <span
+              className="badge badge-unknown"
+              title="Pipeline-trigger permission is granted only by the project owner"
+              style={{ padding: '7px 12px', fontSize: 11 }}
+            >
+              <Lock size={12} />
+              Trigger Access Restricted
+            </span>
           ) : confirming ? (
             <div className="confirm-bar">
               <span>Trigger Databricks job?</span>
@@ -351,6 +374,59 @@ export function PipelineStatus({
               </article>
             );
           })}
+        </div>
+      )}
+
+      {runHistory.length > 0 && (
+        <div style={{ marginTop: 22 }}>
+          <div className="section-header" style={{ marginBottom: 8 }}>
+            <div>
+              <h3 className="section-title" style={{ fontSize: 14 }}>
+                Recent Pipeline Runs (Last {runHistory.length})
+              </h3>
+              <p className="section-desc">
+                Airflow DAG history for <code>smartcity_pipeline</code>
+              </p>
+            </div>
+          </div>
+
+          <div className="table-wrap" style={{ marginTop: 6 }}>
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>Run ID</th>
+                  <th>State</th>
+                  <th>Triggered By</th>
+                  <th>Started</th>
+                  <th>Ended</th>
+                  <th>Duration</th>
+                </tr>
+              </thead>
+              <tbody>
+                {runHistory.map((run) => {
+                  const badge = getStatusBadge(run.state);
+                  return (
+                    <tr key={run.dag_run_id}>
+                      <td className="mono" style={{ fontSize: 11.5 }}>
+                        {run.dag_run_id}
+                      </td>
+                      <td>
+                        <span className={`badge ${badge.cls}`}>{badge.label}</span>
+                      </td>
+                      <td>{run.triggered_by || '—'}</td>
+                      <td className="mono" style={{ color: '#94a3b8' }}>
+                        {formatShortTimestamp(run.start_date) || '—'}
+                      </td>
+                      <td className="mono" style={{ color: '#94a3b8' }}>
+                        {formatShortTimestamp(run.end_date) || '—'}
+                      </td>
+                      <td className="mono">{formatDuration(run.duration_seconds)}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
     </section>

@@ -79,6 +79,11 @@ export function AuthProvider({ children }) {
     isAuthenticated: Boolean(user && token),
     isAdmin: Boolean(user && user.role === 'admin' && user.is_approved),
     isOwner: Boolean(user && user.is_owner && user.is_approved),
+    canTriggerPipeline: Boolean(
+      user &&
+        user.is_approved &&
+        (user.is_owner || user.can_trigger_pipeline)
+    ),
     checkingSession,
     authModalOpen,
     openAuthModal: () => setAuthModalOpen(true),

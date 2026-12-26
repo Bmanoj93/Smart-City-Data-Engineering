@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  CheckCircle2,
   KeyRound,
   Loader2,
   Lock,
+  Play,
   RefreshCw,
   ShieldCheck,
   UserCheck,
@@ -11,12 +13,16 @@ import {
   UserX,
   Users,
   X,
+  XCircle,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import {
+  approveUser,
   createUser,
   fetchUsers,
+  rejectUser,
   resetUserPassword,
+  updatePipelineAccess,
   updateUserStatus,
 } from '../services/api';
 import Loading from './Loading';
@@ -43,6 +49,14 @@ function formatDate(iso) {
   });
 }
 
+function getApprovalBadge(user) {
+  const status = String(user.approval_status || (user.is_approved ? 'APPROVED' : 'DISABLED')).toUpperCase();
+  if (status === 'PENDING') return { label: 'PENDING', cls: 'badge-medium' };
+  if (status === 'APPROVED') return { label: 'ACTIVE', cls: 'badge-low' };
+  if (status === 'REJECTED') return { label: 'REJECTED', cls: 'badge-high' };
+  return { label: 'DISABLED', cls: 'badge-high' };
+}
+
 export function UserManagement() {
   const { isAuthenticated, isOwner, openAuthModal } = useAuth();
 
@@ -54,6 +68,7 @@ export function UserManagement() {
 
   // Add User Modal state
   const [addOpen, setAddOpen] = useState(false);
+  const [newFullName, setNewFullName] = useState('');
   const [newEmail, setNewEmail] = useState('');
   const [newTempPassword, setNewTempPassword] = useState('');
   const [creating, setCreating] = useState(false);
@@ -85,8 +100,11 @@ export function UserManagement() {
     }
   }, [isAuthenticated, isOwner, loadUsers]);
 
+  const pendingCount = users.filter((u) => u.approval_status === 'PENDING').length;
+
   const handleOpenAdd = () => {
     setAddError(null);
+    setNewFullName('');
     setNewEmail('');
     setNewTempPassword('');
     setAddOpen(true);
@@ -97,12 +115,13 @@ export function UserManagement() {
     setAddError(null);
     setCreating(true);
     try {
-      const res = await createUser(newEmail.trim(), newTempPassword);
+      const res = await createUser(newEmail.trim(), newTempPassword, newFullName.trim());
       setFeedback({
         type: 'success',
-        text: `Created approved admin account for ${res.user?.email || newEmail.trim()}. Share the temporary password securely.`,
+        text: `Created approved user account for ${res.user?.email || newEmail.trim()} (role: user, pipeline trigger: not granted).`,
       });
       setAddOpen(false);
+      setNewFullName('');
       setNewEmail('');
       setNewTempPassword('');
       await loadUsers();
@@ -110,6 +129,40 @@ export function UserManagement() {
       setAddError(err?.message || 'Failed to create user.');
     } finally {
       setCreating(false);
+    }
+  };
+
+  const handleApprove = async (targetUser) => {
+    setFeedback(null);
+    setBusyUserId(targetUser.id);
+    try {
+      await approveUser(targetUser.id);
+      setFeedback({
+        type: 'success',
+        text: `Approved ${targetUser.email}. They can now sign in with role 'user'.`,
+      });
+      await loadUsers();
+    } catch (err) {
+      setFeedback({ type: 'error', text: err?.message || 'Failed to approve user.' });
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleReject = async (targetUser) => {
+    setFeedback(null);
+    setBusyUserId(targetUser.id);
+    try {
+      await rejectUser(targetUser.id);
+      setFeedback({
+        type: 'success',
+        text: `Rejected registration request for ${targetUser.email}.`,
+      });
+      await loadUsers();
+    } catch (err) {
+      setFeedback({ type: 'error', text: err?.message || 'Failed to reject user.' });
+    } finally {
+      setBusyUserId(null);
     }
   };
 
@@ -121,13 +174,36 @@ export function UserManagement() {
       await updateUserStatus(targetUser.id, nextApproved);
       setFeedback({
         type: 'success',
-        text: `${targetUser.email} is now ${nextApproved ? 'ACTIVE (admin)' : 'DISABLED'}.`,
+        text: `${targetUser.email} is now ${nextApproved ? 'ACTIVE' : 'DISABLED'}.`,
       });
       await loadUsers();
     } catch (err) {
       setFeedback({
         type: 'error',
         text: err?.message || 'Failed to update user status.',
+      });
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleTogglePipelineAccess = async (targetUser) => {
+    setFeedback(null);
+    setBusyUserId(targetUser.id);
+    const nextEnabled = !targetUser.can_trigger_pipeline;
+    try {
+      await updatePipelineAccess(targetUser.id, nextEnabled);
+      setFeedback({
+        type: 'success',
+        text: nextEnabled
+          ? `Granted pipeline-trigger permission (admin) to ${targetUser.email}.`
+          : `Revoked pipeline-trigger permission from ${targetUser.email} (role reset to user).`,
+      });
+      await loadUsers();
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'Failed to update pipeline-trigger access.',
       });
     } finally {
       setBusyUserId(null);
@@ -170,7 +246,7 @@ export function UserManagement() {
             Project Owner Access Required
           </h2>
           <p style={{ marginBottom: 16, color: '#94a3b8' }}>
-            Only the project owner account can view and manage approved user accounts.
+            Only the project owner account can view and manage user accounts.
           </p>
           {!isAuthenticated && (
             <button type="button" className="refresh-btn" onClick={openAuthModal}>
@@ -192,11 +268,17 @@ export function UserManagement() {
             User Management
           </h2>
           <p className="panel-subtitle">
-            Owner-only controls for approved accounts. Every active user has admin access to trigger pipelines.
+            Approve or reject pending requests. At most one approved non-owner member may
+            be granted pipeline-trigger access.
           </p>
         </div>
 
         <div className="pipeline-actions">
+          {pendingCount > 0 && (
+            <span className="badge badge-medium">
+              {pendingCount} Pending Request{pendingCount === 1 ? '' : 's'}
+            </span>
+          )}
           <button
             type="button"
             className="auth-btn"
@@ -224,7 +306,7 @@ export function UserManagement() {
       )}
 
       {loading && users.length === 0 ? (
-        <Loading label="Loading approved user accounts..." />
+        <Loading label="Loading user accounts..." />
       ) : error ? (
         <ErrorMessage
           title="Unable to load users"
@@ -240,9 +322,11 @@ export function UserManagement() {
           <table className="data-table">
             <thead>
               <tr>
+                <th>Name</th>
                 <th>Email / Account</th>
                 <th>Role</th>
                 <th>Status</th>
+                <th>Pipeline Trigger</th>
                 <th>Updated</th>
                 <th>Actions</th>
               </tr>
@@ -250,52 +334,149 @@ export function UserManagement() {
             <tbody>
               {users.map((u) => {
                 const isBusy = busyUserId === u.id;
+                const statusBadge = getApprovalBadge(u);
+                const isPending = u.approval_status === 'PENDING';
+                const isRejected = u.approval_status === 'REJECTED';
+
                 return (
                   <tr key={u.id}>
+                    <td style={{ fontWeight: 500 }}>{u.full_name || '—'}</td>
                     <td style={{ fontWeight: 600 }}>{u.email || u.username}</td>
                     <td>
-                      <span className={`badge ${u.is_owner ? 'badge-low' : 'badge-medium'}`}>
-                        {u.is_owner ? 'OWNER • ADMIN' : 'ADMIN'}
+                      <span
+                        className={`badge ${
+                          u.is_owner
+                            ? 'badge-low'
+                            : u.role === 'admin'
+                              ? 'badge-medium'
+                              : 'badge-unknown'
+                        }`}
+                      >
+                        {u.is_owner ? 'OWNER' : String(u.role || 'user').toUpperCase()}
                       </span>
                     </td>
                     <td>
-                      <span className={`badge ${u.is_approved ? 'badge-low' : 'badge-high'}`}>
-                        {u.is_approved ? 'ACTIVE' : 'DISABLED'}
-                      </span>
+                      <span className={`badge ${statusBadge.cls}`}>{statusBadge.label}</span>
+                    </td>
+                    <td>
+                      {u.is_owner ? (
+                        <span className="badge badge-low">ALWAYS</span>
+                      ) : u.can_trigger_pipeline ? (
+                        <span className="badge badge-low">ALLOWED</span>
+                      ) : (
+                        <span className="badge badge-unknown">NONE</span>
+                      )}
                     </td>
                     <td className="mono" style={{ color: '#94a3b8' }}>
                       {formatDate(u.updated_at)}
                     </td>
                     <td>
-                      <div style={{ display: 'inline-flex', gap: 8 }}>
-                        <button
-                          type="button"
-                          className="auth-btn"
-                          style={{ padding: '5px 10px', fontSize: 11.5 }}
-                          onClick={() => handleOpenReset(u)}
-                          disabled={isBusy}
-                        >
-                          <KeyRound size={12} />
-                          <span>Reset Password</span>
-                        </button>
-                        {!u.is_owner && (
-                          <button
-                            type="button"
-                            className="auth-btn"
-                            style={{
-                              padding: '5px 10px',
-                              fontSize: 11.5,
-                              borderColor: u.is_approved
-                                ? 'rgba(239, 68, 68, 0.35)'
-                                : 'rgba(16, 185, 129, 0.35)',
-                              color: u.is_approved ? '#fca5a5' : '#6ee7b7',
-                            }}
-                            onClick={() => handleToggleStatus(u)}
-                            disabled={isBusy}
-                          >
-                            {u.is_approved ? <UserX size={12} /> : <UserCheck size={12} />}
-                            <span>{u.is_approved ? 'Disable User' : 'Enable User'}</span>
-                          </button>
+                      <div style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
+                        {isPending ? (
+                          <>
+                            <button
+                              type="button"
+                              className="auth-btn"
+                              style={{
+                                padding: '5px 10px',
+                                fontSize: 11.5,
+                                borderColor: 'rgba(16, 185, 129, 0.35)',
+                                color: '#6ee7b7',
+                              }}
+                              onClick={() => handleApprove(u)}
+                              disabled={isBusy}
+                            >
+                              <CheckCircle2 size={12} />
+                              <span>Approve</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="auth-btn"
+                              style={{
+                                padding: '5px 10px',
+                                fontSize: 11.5,
+                                borderColor: 'rgba(239, 68, 68, 0.35)',
+                                color: '#fca5a5',
+                              }}
+                              onClick={() => handleReject(u)}
+                              disabled={isBusy}
+                            >
+                              <XCircle size={12} />
+                              <span>Reject</span>
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            {!u.is_owner && u.is_approved && (
+                              <button
+                                type="button"
+                                className="auth-btn"
+                                style={{
+                                  padding: '5px 10px',
+                                  fontSize: 11.5,
+                                  borderColor: u.can_trigger_pipeline
+                                    ? 'rgba(245, 158, 11, 0.4)'
+                                    : 'rgba(34, 211, 238, 0.35)',
+                                  color: u.can_trigger_pipeline ? '#fcd34d' : '#67e8f9',
+                                }}
+                                onClick={() => handleTogglePipelineAccess(u)}
+                                disabled={isBusy}
+                              >
+                                <Play size={11} />
+                                <span>
+                                  {u.can_trigger_pipeline
+                                    ? 'Revoke Trigger'
+                                    : 'Grant Trigger'}
+                                </span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="auth-btn"
+                              style={{ padding: '5px 10px', fontSize: 11.5 }}
+                              onClick={() => handleOpenReset(u)}
+                              disabled={isBusy}
+                            >
+                              <KeyRound size={12} />
+                              <span>Reset Password</span>
+                            </button>
+                            {!u.is_owner && !isRejected && (
+                              <button
+                                type="button"
+                                className="auth-btn"
+                                style={{
+                                  padding: '5px 10px',
+                                  fontSize: 11.5,
+                                  borderColor: u.is_approved
+                                    ? 'rgba(239, 68, 68, 0.35)'
+                                    : 'rgba(16, 185, 129, 0.35)',
+                                  color: u.is_approved ? '#fca5a5' : '#6ee7b7',
+                                }}
+                                onClick={() => handleToggleStatus(u)}
+                                disabled={isBusy}
+                              >
+                                {u.is_approved ? <UserX size={12} /> : <UserCheck size={12} />}
+                                <span>{u.is_approved ? 'Disable' : 'Enable'}</span>
+                              </button>
+                            )}
+                            {!u.is_owner && isRejected && (
+                              <button
+                                type="button"
+                                className="auth-btn"
+                                style={{
+                                  padding: '5px 10px',
+                                  fontSize: 11.5,
+                                  borderColor: 'rgba(16, 185, 129, 0.35)',
+                                  color: '#6ee7b7',
+                                }}
+                                onClick={() => handleApprove(u)}
+                                disabled={isBusy}
+                              >
+                                <CheckCircle2 size={12} />
+                                <span>Approve</span>
+                              </button>
+                            )}
+                          </>
                         )}
                       </div>
                     </td>
@@ -325,7 +506,7 @@ export function UserManagement() {
                   <div>
                     <h2 className="modal-title">Add Approved User</h2>
                     <p className="modal-subtitle">
-                      Account receives admin role immediately
+                      Starts with role <strong>user</strong> (no trigger access by default)
                     </p>
                   </div>
                 </div>
@@ -347,6 +528,17 @@ export function UserManagement() {
                 )}
 
                 <label className="form-field">
+                  <span>Full Name</span>
+                  <input
+                    type="text"
+                    value={newFullName}
+                    onChange={(e) => setNewFullName(e.target.value)}
+                    placeholder="Enter user's full name"
+                    autoFocus
+                  />
+                </label>
+
+                <label className="form-field">
                   <span>Email Address</span>
                   <input
                     type="email"
@@ -354,7 +546,6 @@ export function UserManagement() {
                     onChange={(e) => setNewEmail(e.target.value)}
                     placeholder="user@company.com"
                     required
-                    autoFocus
                   />
                 </label>
 

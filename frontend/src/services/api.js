@@ -176,6 +176,20 @@ function getAuthHeaders() {
   return authToken ? { Authorization: `Bearer ${authToken}` } : {};
 }
 
+export async function registerRequest(fullName, email, password) {
+  try {
+    const { data } = await apiClient.post('/auth/register', {
+      full_name: fullName,
+      email,
+      password,
+    });
+    return data;
+  } catch (error) {
+    const detail = error.response?.data?.detail;
+    throw new Error(detail || normalizeApiError(error, 'Request Access'));
+  }
+}
+
 export async function loginRequest(username, password) {
   try {
     const { data } = await apiClient.post('/auth/login', { username, password });
@@ -246,17 +260,59 @@ export async function fetchUsers() {
   }
 }
 
-export async function createUser(email, temporaryPassword) {
+export async function createUser(email, temporaryPassword, fullName = '') {
   try {
     const { data } = await apiClient.post(
       '/admin/users',
-      { email, temporary_password: temporaryPassword },
+      { email, temporary_password: temporaryPassword, full_name: fullName },
       { headers: getAuthHeaders() }
     );
     return data;
   } catch (error) {
     const detail = error.response?.data?.detail;
     throw new Error(detail || normalizeApiError(error, 'Create User'));
+  }
+}
+
+export async function approveUser(userId) {
+  try {
+    const { data } = await apiClient.post(
+      `/admin/users/${userId}/approve`,
+      {},
+      { headers: getAuthHeaders() }
+    );
+    return data;
+  } catch (error) {
+    const detail = error.response?.data?.detail;
+    throw new Error(detail || normalizeApiError(error, 'Approve User'));
+  }
+}
+
+export async function rejectUser(userId) {
+  try {
+    const { data } = await apiClient.post(
+      `/admin/users/${userId}/reject`,
+      {},
+      { headers: getAuthHeaders() }
+    );
+    return data;
+  } catch (error) {
+    const detail = error.response?.data?.detail;
+    throw new Error(detail || normalizeApiError(error, 'Reject User'));
+  }
+}
+
+export async function updatePipelineAccess(userId, enabled) {
+  try {
+    const { data } = await apiClient.patch(
+      `/admin/users/${userId}/pipeline-access`,
+      { can_trigger_pipeline: enabled },
+      { headers: getAuthHeaders() }
+    );
+    return data;
+  } catch (error) {
+    const detail = error.response?.data?.detail;
+    throw new Error(detail || normalizeApiError(error, 'Update Pipeline Access'));
   }
 }
 
