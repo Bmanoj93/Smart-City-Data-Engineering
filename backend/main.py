@@ -1,8 +1,10 @@
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from datetime import datetime
 import os
 import socket
+import threading
 import time
 import requests
 from pathlib import Path
@@ -71,6 +73,34 @@ app.add_middleware(
 
 # In-memory cache for sensor metadata lookups (avoids repeated external API calls)
 _sensor_metadata_cache = {}
+
+# Thread-safe TTL cache for Databricks & status endpoints (reduces SQL Warehouse load)
+API_CACHE_TTL_SECONDS = max(5, int(os.getenv("API_CACHE_TTL_SECONDS", "45")))
+_ttl_cache = {}
+_ttl_cache_lock = threading.Lock()
+
+
+def _cache_get(key: str):
+    with _ttl_cache_lock:
+        entry = _ttl_cache.get(key)
+        if not entry:
+            return None
+        expires_at, value = entry
+        if time.monotonic() >= expires_at:
+            _ttl_cache.pop(key, None)
+            return None
+        return value
+
+
+def _cache_set(key: str, value, ttl_seconds: int = API_CACHE_TTL_SECONDS):
+    with _ttl_cache_lock:
+        _ttl_cache[key] = (time.monotonic() + ttl_seconds, value)
+
+
+def _cache_invalidate(*keys: str):
+    with _ttl_cache_lock:
+        for key in keys:
+            _ttl_cache.pop(key, None)
 
 # Ensure the SQLite approved-users database exists at startup
 init_user_db()
@@ -252,7 +282,11 @@ def test_databricks():
 
 
 @app.get("/traffic-live")
-def get_live_traffic():
+def get_live_traffic(refresh: bool = Query(default=False)):
+    if not refresh:
+        cached = _cache_get("traffic_live")
+        if cached is not None:
+            return cached
 
     connection = None
     cursor = None
@@ -270,10 +304,12 @@ def get_live_traffic():
         columns = [desc[0] for desc in cursor.description]
         rows = cursor.fetchall()
 
-        return [
+        data = [
             dict(zip(columns, row))
             for row in rows
         ]
+        _cache_set("traffic_live", data)
+        return data
 
     except Exception as e:
         return {
@@ -290,7 +326,11 @@ def get_live_traffic():
 
 
 @app.get("/weather-live")
-def get_live_weather():
+def get_live_weather(refresh: bool = Query(default=False)):
+    if not refresh:
+        cached = _cache_get("weather_live")
+        if cached is not None:
+            return cached
 
     connection = None
     cursor = None
@@ -308,10 +348,12 @@ def get_live_weather():
         columns = [desc[0] for desc in cursor.description]
         rows = cursor.fetchall()
 
-        return [
+        data = [
             dict(zip(columns, row))
             for row in rows
         ]
+        _cache_set("weather_live", data)
+        return data
 
     except Exception as e:
         return {
@@ -328,7 +370,11 @@ def get_live_weather():
 
 
 @app.get("/air-quality-live")
-def get_live_air_quality():
+def get_live_air_quality(refresh: bool = Query(default=False)):
+    if not refresh:
+        cached = _cache_get("air_quality_live")
+        if cached is not None:
+            return cached
 
     connection = None
     cursor = None
@@ -346,10 +392,12 @@ def get_live_air_quality():
         columns = [desc[0] for desc in cursor.description]
         rows = cursor.fetchall()
 
-        return [
+        data = [
             dict(zip(columns, row))
             for row in rows
         ]
+        _cache_set("air_quality_live", data)
+        return data
 
     except Exception as e:
         return {
@@ -382,7 +430,12 @@ def _check_tcp_port(host: str, port: int, timeout: float = 1.5):
 
 
 @app.get("/weather-history")
-def get_weather_history():
+def get_weather_history(refresh: bool = Query(default=False)):
+    if not refresh:
+        cached = _cache_get("weather_history")
+        if cached is not None:
+            return cached
+
     connection = None
     cursor = None
     try:
@@ -401,13 +454,15 @@ def get_weather_history():
         """)
         columns = [desc[0] for desc in cursor.description]
         rows = cursor.fetchall()
-        return [
+        data = [
             {
                 col: (val.isoformat() if hasattr(val, "isoformat") else val)
                 for col, val in zip(columns, row)
             }
             for row in rows
         ]
+        _cache_set("weather_history", data)
+        return data
     except Exception as e:
         return {"status": "failed", "error": str(e)}
     finally:
@@ -418,7 +473,12 @@ def get_weather_history():
 
 
 @app.get("/air-quality-history")
-def get_air_quality_history():
+def get_air_quality_history(refresh: bool = Query(default=False)):
+    if not refresh:
+        cached = _cache_get("air_quality_history")
+        if cached is not None:
+            return cached
+
     connection = None
     cursor = None
     try:
@@ -437,13 +497,15 @@ def get_air_quality_history():
         """)
         columns = [desc[0] for desc in cursor.description]
         rows = cursor.fetchall()
-        return [
+        data = [
             {
                 col: (val.isoformat() if hasattr(val, "isoformat") else val)
                 for col, val in zip(columns, row)
             }
             for row in rows
         ]
+        _cache_set("air_quality_history", data)
+        return data
     except Exception as e:
         return {"status": "failed", "error": str(e)}
     finally:
@@ -503,7 +565,12 @@ def get_sensor_metadata(sensor_id: int):
 
 
 @app.get("/pipeline-status")
-def get_pipeline_status():
+def get_pipeline_status(refresh: bool = Query(default=False)):
+    if not refresh:
+        cached = _cache_get("pipeline_status")
+        if cached is not None:
+            return cached
+
     services = {}
 
     # 1. FastAPI Backend (always healthy if responding)
@@ -686,10 +753,13 @@ def get_pipeline_status():
         if connection is not None:
             connection.close()
 
-    return {
+    payload = {
         "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "cache_ttl_seconds": API_CACHE_TTL_SECONDS,
         "services": services,
     }
+    _cache_set("pipeline_status", payload)
+    return payload
 
 
 # ---------------- AIRFLOW DAG TRIGGER & LATEST RUN STATUS ----------------
@@ -710,15 +780,65 @@ def _get_airflow_api_config():
 
 
 def _format_dag_run(run: dict):
+    start_date = run.get("start_date")
+    end_date = run.get("end_date")
+    duration_seconds = None
+    if start_date and end_date:
+        try:
+            start_dt = datetime.fromisoformat(start_date.replace("Z", "+00:00"))
+            end_dt = datetime.fromisoformat(end_date.replace("Z", "+00:00"))
+            duration_seconds = max(0, round((end_dt - start_dt).total_seconds()))
+        except Exception:
+            duration_seconds = None
+
+    conf = run.get("conf") or {}
+    triggered_by = conf.get("triggered_by") if isinstance(conf, dict) else None
+    if not triggered_by:
+        triggered_by = "Airflow UI / Manual" if run.get("external_trigger") else "Scheduler"
+
     return {
         "dag_id": run.get("dag_id", AIRFLOW_DAG_ID),
         "dag_run_id": run.get("dag_run_id"),
         "state": run.get("state"),
         "logical_date": run.get("logical_date") or run.get("execution_date"),
-        "start_date": run.get("start_date"),
-        "end_date": run.get("end_date"),
+        "start_date": start_date,
+        "end_date": end_date,
+        "duration_seconds": duration_seconds,
+        "triggered_by": triggered_by,
         "external_trigger": run.get("external_trigger"),
     }
+
+
+@app.get("/pipeline/runs")
+def get_pipeline_runs(limit: int = Query(default=10, ge=1, le=25)):
+    base_url, auth = _get_airflow_api_config()
+    try:
+        res = requests.get(
+            f"{base_url}/dags/{AIRFLOW_DAG_ID}/dagRuns",
+            params={"order_by": "-execution_date", "limit": limit},
+            auth=auth,
+            timeout=10,
+        )
+        if res.status_code == 401:
+            raise HTTPException(status_code=502, detail="Airflow API authentication failed.")
+        if res.status_code != 200:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Airflow returned HTTP {res.status_code} when reading DAG runs.",
+            )
+        runs = res.json().get("dag_runs") or []
+        return {
+            "dag_id": AIRFLOW_DAG_ID,
+            "count": len(runs),
+            "runs": [_format_dag_run(r) for r in runs],
+        }
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to reach Airflow REST API at the configured address.",
+        )
 
 
 @app.get("/pipeline/runs/latest")
@@ -795,6 +915,7 @@ def trigger_pipeline(current_user: dict = Depends(require_admin)):
                 detail=f"Airflow rejected trigger request (HTTP {trigger_res.status_code}).",
             )
 
+        _cache_invalidate("pipeline_status")
         return {
             "status": "triggered",
             "triggered_by": current_user["username"],
