@@ -1,0 +1,474 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
+import {
+  KeyRound,
+  Loader2,
+  Lock,
+  RefreshCw,
+  ShieldCheck,
+  UserCheck,
+  UserPlus,
+  UserX,
+  Users,
+  X,
+} from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
+import {
+  createUser,
+  fetchUsers,
+  resetUserPassword,
+  updateUserStatus,
+} from '../services/api';
+import Loading from './Loading';
+import ErrorMessage from './ErrorMessage';
+
+function generateTempPassword(length = 16) {
+  const charset = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%&*';
+  const values = new Uint32Array(length);
+  window.crypto.getRandomValues(values);
+  return Array.from(values, (v) => charset[v % charset.length]).join('');
+}
+
+function formatDate(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  });
+}
+
+export function UserManagement() {
+  const { isAuthenticated, isOwner, openAuthModal } = useAuth();
+
+  const [users, setUsers] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState(null);
+  const [feedback, setFeedback] = useState(null);
+  const [busyUserId, setBusyUserId] = useState(null);
+
+  // Add User Modal state
+  const [addOpen, setAddOpen] = useState(false);
+  const [newEmail, setNewEmail] = useState('');
+  const [newTempPassword, setNewTempPassword] = useState('');
+  const [creating, setCreating] = useState(false);
+  const [addError, setAddError] = useState(null);
+
+  // Reset Password Modal state
+  const [resetTarget, setResetTarget] = useState(null);
+  const [resetPasswordVal, setResetPasswordVal] = useState('');
+  const [resetting, setResetting] = useState(false);
+  const [resetError, setResetError] = useState(null);
+
+  const loadUsers = useCallback(async () => {
+    if (!isOwner) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const list = await fetchUsers();
+      setUsers(list);
+    } catch (err) {
+      setError(err?.message || 'Unable to load users.');
+    } finally {
+      setLoading(false);
+    }
+  }, [isOwner]);
+
+  useEffect(() => {
+    if (isAuthenticated && isOwner) {
+      loadUsers();
+    }
+  }, [isAuthenticated, isOwner, loadUsers]);
+
+  const handleOpenAdd = () => {
+    setAddError(null);
+    setNewEmail('');
+    setNewTempPassword('');
+    setAddOpen(true);
+  };
+
+  const handleCreateUser = async (e) => {
+    e.preventDefault();
+    setAddError(null);
+    setCreating(true);
+    try {
+      const res = await createUser(newEmail.trim(), newTempPassword);
+      setFeedback({
+        type: 'success',
+        text: `Created approved admin account for ${res.user?.email || newEmail.trim()}. Share the temporary password securely.`,
+      });
+      setAddOpen(false);
+      setNewEmail('');
+      setNewTempPassword('');
+      await loadUsers();
+    } catch (err) {
+      setAddError(err?.message || 'Failed to create user.');
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const handleToggleStatus = async (targetUser) => {
+    setFeedback(null);
+    setBusyUserId(targetUser.id);
+    const nextApproved = !targetUser.is_approved;
+    try {
+      await updateUserStatus(targetUser.id, nextApproved);
+      setFeedback({
+        type: 'success',
+        text: `${targetUser.email} is now ${nextApproved ? 'ACTIVE (admin)' : 'DISABLED'}.`,
+      });
+      await loadUsers();
+    } catch (err) {
+      setFeedback({
+        type: 'error',
+        text: err?.message || 'Failed to update user status.',
+      });
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleOpenReset = (targetUser) => {
+    setResetError(null);
+    setResetPasswordVal('');
+    setResetTarget(targetUser);
+  };
+
+  const handleConfirmReset = async (e) => {
+    e.preventDefault();
+    if (!resetTarget) return;
+    setResetError(null);
+    setResetting(true);
+    try {
+      await resetUserPassword(resetTarget.id, resetPasswordVal);
+      setFeedback({
+        type: 'success',
+        text: `Password reset for ${resetTarget.email}. Share the new temporary password securely.`,
+      });
+      setResetTarget(null);
+      setResetPasswordVal('');
+      await loadUsers();
+    } catch (err) {
+      setResetError(err?.message || 'Failed to reset password.');
+    } finally {
+      setResetting(false);
+    }
+  };
+
+  if (!isAuthenticated || !isOwner) {
+    return (
+      <section className="panel animate-in">
+        <div className="empty-state" style={{ padding: '48px 24px' }}>
+          <Lock size={28} style={{ color: '#22d3ee', marginBottom: 12 }} />
+          <h2 style={{ fontSize: 16, fontWeight: 600, color: '#f1f5f9', marginBottom: 6 }}>
+            Project Owner Access Required
+          </h2>
+          <p style={{ marginBottom: 16, color: '#94a3b8' }}>
+            Only the project owner account can view and manage approved user accounts.
+          </p>
+          {!isAuthenticated && (
+            <button type="button" className="refresh-btn" onClick={openAuthModal}>
+              <ShieldCheck size={14} />
+              <span>Sign In</span>
+            </button>
+          )}
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <section className="panel animate-in">
+      <div className="panel-header">
+        <div className="panel-title-group">
+          <h2 className="panel-title">
+            <Users size={18} />
+            User Management
+          </h2>
+          <p className="panel-subtitle">
+            Owner-only controls for approved accounts. Every active user has admin access to trigger pipelines.
+          </p>
+        </div>
+
+        <div className="pipeline-actions">
+          <button
+            type="button"
+            className="auth-btn"
+            onClick={loadUsers}
+            disabled={loading}
+          >
+            <RefreshCw size={13} className={loading ? 'spin' : ''} />
+            <span>Reload</span>
+          </button>
+          <button
+            type="button"
+            className="run-pipeline-btn"
+            onClick={handleOpenAdd}
+          >
+            <UserPlus size={14} />
+            <span>Add User</span>
+          </button>
+        </div>
+      </div>
+
+      {feedback && (
+        <div className={`pipeline-feedback ${feedback.type}`} role="status">
+          {feedback.text}
+        </div>
+      )}
+
+      {loading && users.length === 0 ? (
+        <Loading label="Loading approved user accounts..." />
+      ) : error ? (
+        <ErrorMessage
+          title="Unable to load users"
+          message={error}
+          onRetry={loadUsers}
+        />
+      ) : users.length === 0 ? (
+        <div className="empty-state">
+          No registered user accounts found. Click <strong>Add User</strong> to create one.
+        </div>
+      ) : (
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead>
+              <tr>
+                <th>Email / Account</th>
+                <th>Role</th>
+                <th>Status</th>
+                <th>Updated</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {users.map((u) => {
+                const isBusy = busyUserId === u.id;
+                return (
+                  <tr key={u.id}>
+                    <td style={{ fontWeight: 600 }}>{u.email || u.username}</td>
+                    <td>
+                      <span className={`badge ${u.is_owner ? 'badge-low' : 'badge-medium'}`}>
+                        {u.is_owner ? 'OWNER • ADMIN' : 'ADMIN'}
+                      </span>
+                    </td>
+                    <td>
+                      <span className={`badge ${u.is_approved ? 'badge-low' : 'badge-high'}`}>
+                        {u.is_approved ? 'ACTIVE' : 'DISABLED'}
+                      </span>
+                    </td>
+                    <td className="mono" style={{ color: '#94a3b8' }}>
+                      {formatDate(u.updated_at)}
+                    </td>
+                    <td>
+                      <div style={{ display: 'inline-flex', gap: 8 }}>
+                        <button
+                          type="button"
+                          className="auth-btn"
+                          style={{ padding: '5px 10px', fontSize: 11.5 }}
+                          onClick={() => handleOpenReset(u)}
+                          disabled={isBusy}
+                        >
+                          <KeyRound size={12} />
+                          <span>Reset Password</span>
+                        </button>
+                        {!u.is_owner && (
+                          <button
+                            type="button"
+                            className="auth-btn"
+                            style={{
+                              padding: '5px 10px',
+                              fontSize: 11.5,
+                              borderColor: u.is_approved
+                                ? 'rgba(239, 68, 68, 0.35)'
+                                : 'rgba(16, 185, 129, 0.35)',
+                              color: u.is_approved ? '#fca5a5' : '#6ee7b7',
+                            }}
+                            onClick={() => handleToggleStatus(u)}
+                            disabled={isBusy}
+                          >
+                            {u.is_approved ? <UserX size={12} /> : <UserCheck size={12} />}
+                            <span>{u.is_approved ? 'Disable User' : 'Enable User'}</span>
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {/* Add User Modal */}
+      {addOpen &&
+        createPortal(
+          <div
+            className="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            onClick={() => setAddOpen(false)}
+          >
+            <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-header">
+                <div className="modal-title-group">
+                  <div className="brand-mark" style={{ width: 36, height: 36 }}>
+                    <UserPlus size={18} />
+                  </div>
+                  <div>
+                    <h2 className="modal-title">Add Approved User</h2>
+                    <p className="modal-subtitle">
+                      Account receives admin role immediately
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="modal-close-btn"
+                  onClick={() => setAddOpen(false)}
+                  aria-label="Close"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              <form className="modal-form" onSubmit={handleCreateUser}>
+                {addError && (
+                  <div className="pipeline-feedback error" style={{ marginBottom: 0 }}>
+                    {addError}
+                  </div>
+                )}
+
+                <label className="form-field">
+                  <span>Email Address</span>
+                  <input
+                    type="email"
+                    value={newEmail}
+                    onChange={(e) => setNewEmail(e.target.value)}
+                    placeholder="user@company.com"
+                    required
+                    autoFocus
+                  />
+                </label>
+
+                <label className="form-field">
+                  <span style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>Temporary Password (min 10 chars)</span>
+                    <button
+                      type="button"
+                      style={{ color: '#67e8f9', fontSize: 11, fontWeight: 600 }}
+                      onClick={() => setNewTempPassword(generateTempPassword())}
+                    >
+                      Generate
+                    </button>
+                  </span>
+                  <input
+                    type="text"
+                    value={newTempPassword}
+                    onChange={(e) => setNewTempPassword(e.target.value)}
+                    placeholder="Enter or generate temporary password"
+                    minLength={10}
+                    required
+                  />
+                </label>
+
+                <button
+                  type="submit"
+                  className="refresh-btn"
+                  style={{ width: '100%', justifyContent: 'center', marginTop: 4 }}
+                  disabled={creating}
+                >
+                  {creating ? <Loader2 size={15} className="spin" /> : <UserPlus size={15} />}
+                  <span>{creating ? 'Creating...' : 'Create User Account'}</span>
+                </button>
+              </form>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* Reset Password Modal */}
+      {resetTarget &&
+        createPortal(
+          <div
+            className="modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            onClick={() => setResetTarget(null)}
+          >
+            <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+              <div className="modal-header">
+                <div className="modal-title-group">
+                  <div className="brand-mark" style={{ width: 36, height: 36 }}>
+                    <KeyRound size={18} />
+                  </div>
+                  <div>
+                    <h2 className="modal-title">Reset Password</h2>
+                    <p className="modal-subtitle">{resetTarget.email}</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="modal-close-btn"
+                  onClick={() => setResetTarget(null)}
+                  aria-label="Close"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              <form className="modal-form" onSubmit={handleConfirmReset}>
+                {resetError && (
+                  <div className="pipeline-feedback error" style={{ marginBottom: 0 }}>
+                    {resetError}
+                  </div>
+                )}
+
+                <label className="form-field">
+                  <span style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span>New Temporary Password (min 10 chars)</span>
+                    <button
+                      type="button"
+                      style={{ color: '#67e8f9', fontSize: 11, fontWeight: 600 }}
+                      onClick={() => setResetPasswordVal(generateTempPassword())}
+                    >
+                      Generate
+                    </button>
+                  </span>
+                  <input
+                    type="text"
+                    value={resetPasswordVal}
+                    onChange={(e) => setResetPasswordVal(e.target.value)}
+                    placeholder="Enter or generate new password"
+                    minLength={10}
+                    required
+                    autoFocus
+                  />
+                </label>
+
+                <button
+                  type="submit"
+                  className="refresh-btn"
+                  style={{ width: '100%', justifyContent: 'center', marginTop: 4 }}
+                  disabled={resetting}
+                >
+                  {resetting ? <Loader2 size={15} className="spin" /> : <KeyRound size={15} />}
+                  <span>{resetting ? 'Updating...' : 'Save New Password'}</span>
+                </button>
+              </form>
+            </div>
+          </div>,
+          document.body
+        )}
+    </section>
+  );
+}
+
+export default UserManagement;
