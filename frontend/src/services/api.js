@@ -4,7 +4,7 @@ import axios from 'axios';
  * Reusable Axios client configured solely from public Vite environment variables.
  * No tokens, credentials, or Databricks secrets are ever stored in the frontend.
  */
-const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'https://smart-city-data-engineering.onrender.com';
 
 const apiClient = axios.create({
   baseURL: API_BASE_URL,
@@ -150,6 +150,19 @@ export async function fetchLatestPipelineRun(signal) {
   } catch (error) {
     if (axios.isCancel(error)) throw error;
     throw new Error(normalizeApiError(error, 'Latest Pipeline Run'));
+  }
+}
+
+export async function fetchPipelineRuns(limit = 10, signal) {
+  try {
+    const { data } = await apiClient.get('/pipeline/runs', {
+      params: { limit },
+      signal,
+    });
+    return data;
+  } catch (error) {
+    if (axios.isCancel(error)) throw error;
+    throw new Error(normalizeApiError(error, 'Pipeline Run History'));
   }
 }
 
