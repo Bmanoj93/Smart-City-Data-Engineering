@@ -28,7 +28,10 @@ try:
         set_pipeline_trigger_access,
         set_user_active_status,
     )
-    from .email_service import send_registration_notification
+    from .email_service import (
+        send_account_status_email,
+        send_registration_notification,
+    )
 except ImportError:
     from auth import (
         approve_user,
@@ -46,7 +49,10 @@ except ImportError:
         set_pipeline_trigger_access,
         set_user_active_status,
     )
-    from email_service import send_registration_notification
+    from email_service import (
+        send_account_status_email,
+        send_registration_notification,
+    )
 
 app = FastAPI(
     title="Smart City Data Platform",
@@ -160,6 +166,7 @@ def register(payload: RegisterRequest, background_tasks: BackgroundTasks):
         send_registration_notification,
         user["full_name"],
         user["email"],
+        user["created_at"],
     )
     return {
         "status": "pending_approval",
@@ -210,14 +217,34 @@ def admin_create_user(payload: CreateUserRequest, _owner: dict = Depends(require
 
 
 @app.post("/admin/users/{user_id}/approve")
-def admin_approve_user(user_id: int, _owner: dict = Depends(require_owner)):
+def admin_approve_user(
+    user_id: int,
+    background_tasks: BackgroundTasks,
+    _owner: dict = Depends(require_owner),
+):
     user = approve_user(user_id=user_id)
+    background_tasks.add_task(
+        send_account_status_email,
+        user["email"],
+        user["full_name"],
+        "approved",
+    )
     return {"status": "approved", "user": user}
 
 
 @app.post("/admin/users/{user_id}/reject")
-def admin_reject_user(user_id: int, _owner: dict = Depends(require_owner)):
+def admin_reject_user(
+    user_id: int,
+    background_tasks: BackgroundTasks,
+    _owner: dict = Depends(require_owner),
+):
     user = reject_user(user_id=user_id)
+    background_tasks.add_task(
+        send_account_status_email,
+        user["email"],
+        user["full_name"],
+        "rejected",
+    )
     return {"status": "rejected", "user": user}
 
 
@@ -225,11 +252,18 @@ def admin_reject_user(user_id: int, _owner: dict = Depends(require_owner)):
 def admin_update_pipeline_access(
     user_id: int,
     payload: UpdatePipelineAccessRequest,
+    background_tasks: BackgroundTasks,
     _owner: dict = Depends(require_owner),
 ):
     user = set_pipeline_trigger_access(
         user_id=user_id,
         enabled=payload.can_trigger_pipeline,
+    )
+    background_tasks.add_task(
+        send_account_status_email,
+        user["email"],
+        user["full_name"],
+        "operator_granted" if payload.can_trigger_pipeline else "operator_revoked",
     )
     return {"status": "updated", "user": user}
 
@@ -238,12 +272,19 @@ def admin_update_pipeline_access(
 def admin_update_user_status(
     user_id: int,
     payload: UpdateUserStatusRequest,
+    background_tasks: BackgroundTasks,
     owner: dict = Depends(require_owner),
 ):
     user = set_user_active_status(
         user_id=user_id,
         is_approved=payload.is_approved,
         actor_id=owner["id"],
+    )
+    background_tasks.add_task(
+        send_account_status_email,
+        user["email"],
+        user["full_name"],
+        "restored" if payload.is_approved else "revoked",
     )
     return {"status": "updated", "user": user}
 

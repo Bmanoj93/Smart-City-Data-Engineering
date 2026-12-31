@@ -236,7 +236,9 @@ export async function triggerPipeline() {
       throw err;
     }
     if (error.response?.status === 403) {
-      const err = new Error('Admin role required to trigger the pipeline.');
+      const err = new Error(
+        'Only the project owner and the explicitly authorized pipeline operator can trigger the pipeline.'
+      );
       err.status = 403;
       throw err;
     }

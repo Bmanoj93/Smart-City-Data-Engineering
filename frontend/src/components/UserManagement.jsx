@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   CheckCircle2,
@@ -52,15 +52,32 @@ function formatDate(iso) {
 function getApprovalBadge(user) {
   const status = String(user.approval_status || (user.is_approved ? 'APPROVED' : 'DISABLED')).toUpperCase();
   if (status === 'PENDING') return { label: 'PENDING', cls: 'badge-medium' };
-  if (status === 'APPROVED') return { label: 'ACTIVE', cls: 'badge-low' };
+  if (status === 'APPROVED') return { label: 'APPROVED', cls: 'badge-low' };
   if (status === 'REJECTED') return { label: 'REJECTED', cls: 'badge-high' };
-  return { label: 'DISABLED', cls: 'badge-high' };
+  return { label: 'REVOKED', cls: 'badge-high' };
 }
+
+function getRoleBadge(user) {
+  if (user.is_owner) return { label: 'PROJECT OWNER', cls: 'badge-low' };
+  if (user.can_trigger_pipeline && user.is_approved) {
+    return { label: 'PIPELINE OPERATOR', cls: 'badge-medium' };
+  }
+  return { label: 'REGULAR USER', cls: 'badge-unknown' };
+}
+
+const FILTER_TABS = [
+  { id: 'ALL', label: 'All' },
+  { id: 'PENDING', label: 'Pending' },
+  { id: 'APPROVED', label: 'Approved' },
+  { id: 'REJECTED', label: 'Rejected' },
+  { id: 'DISABLED', label: 'Revoked' },
+];
 
 export function UserManagement() {
   const { isAuthenticated, isOwner, openAuthModal } = useAuth();
 
   const [users, setUsers] = useState([]);
+  const [statusFilter, setStatusFilter] = useState('ALL');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [feedback, setFeedback] = useState(null);
@@ -100,7 +117,22 @@ export function UserManagement() {
     }
   }, [isAuthenticated, isOwner, loadUsers]);
 
-  const pendingCount = users.filter((u) => u.approval_status === 'PENDING').length;
+  const counts = useMemo(() => {
+    const map = { ALL: users.length, PENDING: 0, APPROVED: 0, REJECTED: 0, DISABLED: 0 };
+    users.forEach((u) => {
+      const s = String(u.approval_status || (u.is_approved ? 'APPROVED' : 'DISABLED')).toUpperCase();
+      if (s in map) map[s] += 1;
+    });
+    return map;
+  }, [users]);
+
+  const filteredUsers = useMemo(() => {
+    if (statusFilter === 'ALL') return users;
+    return users.filter((u) => {
+      const s = String(u.approval_status || (u.is_approved ? 'APPROVED' : 'DISABLED')).toUpperCase();
+      return s === statusFilter;
+    });
+  }, [users, statusFilter]);
 
   const handleOpenAdd = () => {
     setAddError(null);
@@ -118,7 +150,7 @@ export function UserManagement() {
       const res = await createUser(newEmail.trim(), newTempPassword, newFullName.trim());
       setFeedback({
         type: 'success',
-        text: `Created approved user account for ${res.user?.email || newEmail.trim()} (role: user, pipeline trigger: not granted).`,
+        text: `Created approved Regular User account for ${res.user?.email || newEmail.trim()} (no pipeline-trigger permission).`,
       });
       setAddOpen(false);
       setNewFullName('');
@@ -139,7 +171,7 @@ export function UserManagement() {
       await approveUser(targetUser.id);
       setFeedback({
         type: 'success',
-        text: `Approved ${targetUser.email}. They can now sign in with role 'user'.`,
+        text: `Approved ${targetUser.email} as Regular User. Approval email notification queued.`,
       });
       await loadUsers();
     } catch (err) {
@@ -156,7 +188,7 @@ export function UserManagement() {
       await rejectUser(targetUser.id);
       setFeedback({
         type: 'success',
-        text: `Rejected registration request for ${targetUser.email}.`,
+        text: `Rejected registration request for ${targetUser.email}. Rejection email notification queued.`,
       });
       await loadUsers();
     } catch (err) {
@@ -174,7 +206,9 @@ export function UserManagement() {
       await updateUserStatus(targetUser.id, nextApproved);
       setFeedback({
         type: 'success',
-        text: `${targetUser.email} is now ${nextApproved ? 'ACTIVE' : 'DISABLED'}.`,
+        text: nextApproved
+          ? `Restored access for ${targetUser.email}. Notification email queued.`
+          : `Revoked access for ${targetUser.email}. Existing sessions invalidated and notification queued.`,
       });
       await loadUsers();
     } catch (err) {
@@ -196,8 +230,8 @@ export function UserManagement() {
       setFeedback({
         type: 'success',
         text: nextEnabled
-          ? `Granted pipeline-trigger permission (admin) to ${targetUser.email}.`
-          : `Revoked pipeline-trigger permission from ${targetUser.email} (role reset to user).`,
+          ? `Granted Authorized Pipeline Operator permission to ${targetUser.email}.`
+          : `Removed Pipeline Operator permission from ${targetUser.email} (reverted to Regular User).`,
       });
       await loadUsers();
     } catch (err) {
@@ -225,7 +259,7 @@ export function UserManagement() {
       await resetUserPassword(resetTarget.id, resetPasswordVal);
       setFeedback({
         type: 'success',
-        text: `Password reset for ${resetTarget.email}. Share the new temporary password securely.`,
+        text: `Password reset for ${resetTarget.email}. All previous sessions for this user were invalidated.`,
       });
       setResetTarget(null);
       setResetPasswordVal('');
@@ -268,15 +302,15 @@ export function UserManagement() {
             User Management
           </h2>
           <p className="panel-subtitle">
-            Approve or reject pending requests. At most one approved non-owner member may
-            be granted pipeline-trigger access.
+            Approve or reject requests, revoke or restore access, and assign the single
+            authorized non-owner Pipeline Operator.
           </p>
         </div>
 
         <div className="pipeline-actions">
-          {pendingCount > 0 && (
+          {counts.PENDING > 0 && (
             <span className="badge badge-medium">
-              {pendingCount} Pending Request{pendingCount === 1 ? '' : 's'}
+              {counts.PENDING} Pending Request{counts.PENDING === 1 ? '' : 's'}
             </span>
           )}
           <button
@@ -299,6 +333,24 @@ export function UserManagement() {
         </div>
       </div>
 
+      <div
+        className="segmented-control"
+        role="tablist"
+        aria-label="Filter users by status"
+        style={{ marginBottom: 16, flexWrap: 'wrap' }}
+      >
+        {FILTER_TABS.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            className={`segment-btn ${statusFilter === tab.id ? 'active' : ''}`}
+            onClick={() => setStatusFilter(tab.id)}
+          >
+            {tab.label} ({counts[tab.id] || 0})
+          </button>
+        ))}
+      </div>
+
       {feedback && (
         <div className={`pipeline-feedback ${feedback.type}`} role="status">
           {feedback.text}
@@ -313,9 +365,9 @@ export function UserManagement() {
           message={error}
           onRetry={loadUsers}
         />
-      ) : users.length === 0 ? (
+      ) : filteredUsers.length === 0 ? (
         <div className="empty-state">
-          No registered user accounts found. Click <strong>Add User</strong> to create one.
+          No accounts match the <strong>{statusFilter}</strong> filter.
         </div>
       ) : (
         <div className="table-wrap">
@@ -332,9 +384,10 @@ export function UserManagement() {
               </tr>
             </thead>
             <tbody>
-              {users.map((u) => {
+              {filteredUsers.map((u) => {
                 const isBusy = busyUserId === u.id;
                 const statusBadge = getApprovalBadge(u);
+                const roleBadge = getRoleBadge(u);
                 const isPending = u.approval_status === 'PENDING';
                 const isRejected = u.approval_status === 'REJECTED';
 
@@ -343,17 +396,7 @@ export function UserManagement() {
                     <td style={{ fontWeight: 500 }}>{u.full_name || '—'}</td>
                     <td style={{ fontWeight: 600 }}>{u.email || u.username}</td>
                     <td>
-                      <span
-                        className={`badge ${
-                          u.is_owner
-                            ? 'badge-low'
-                            : u.role === 'admin'
-                              ? 'badge-medium'
-                              : 'badge-unknown'
-                        }`}
-                      >
-                        {u.is_owner ? 'OWNER' : String(u.role || 'user').toUpperCase()}
-                      </span>
+                      <span className={`badge ${roleBadge.cls}`}>{roleBadge.label}</span>
                     </td>
                     <td>
                       <span className={`badge ${statusBadge.cls}`}>{statusBadge.label}</span>
@@ -361,7 +404,7 @@ export function UserManagement() {
                     <td>
                       {u.is_owner ? (
                         <span className="badge badge-low">ALWAYS</span>
-                      ) : u.can_trigger_pipeline ? (
+                      ) : u.can_trigger_pipeline && u.is_approved ? (
                         <span className="badge badge-low">ALLOWED</span>
                       ) : (
                         <span className="badge badge-unknown">NONE</span>
@@ -456,7 +499,7 @@ export function UserManagement() {
                                 disabled={isBusy}
                               >
                                 {u.is_approved ? <UserX size={12} /> : <UserCheck size={12} />}
-                                <span>{u.is_approved ? 'Disable' : 'Enable'}</span>
+                                <span>{u.is_approved ? 'Revoke' : 'Restore'}</span>
                               </button>
                             )}
                             {!u.is_owner && isRejected && (
@@ -506,7 +549,7 @@ export function UserManagement() {
                   <div>
                     <h2 className="modal-title">Add Approved User</h2>
                     <p className="modal-subtitle">
-                      Starts with role <strong>user</strong> (no trigger access by default)
+                      Starts as <strong>Regular User</strong> (no trigger access by default)
                     </p>
                   </div>
                 </div>

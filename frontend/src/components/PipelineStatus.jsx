@@ -230,11 +230,11 @@ export function PipelineStatus({
           ) : !canTriggerPipeline ? (
             <span
               className="badge badge-unknown"
-              title="Pipeline-trigger permission is granted only by the project owner"
+              title="Only the Project Owner or the single Authorized Pipeline Operator can trigger the pipeline"
               style={{ padding: '7px 12px', fontSize: 11 }}
             >
               <Lock size={12} />
-              Trigger Access Restricted
+              Operator Access Required
             </span>
           ) : confirming ? (
             <div className="confirm-bar">

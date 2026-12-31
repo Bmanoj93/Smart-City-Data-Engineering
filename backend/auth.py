@@ -8,8 +8,12 @@ Security rules:
 - Only approved accounts (is_approved=TRUE AND approval_status='APPROVED') can log in.
 - Only the project owner (is_owner=TRUE) can manage users and grant/revoke
   pipeline-trigger permission.
+- At most ONE project owner row (enforced by idx_single_owner partial unique index).
 - At most ONE approved non-owner member may hold can_trigger_pipeline=TRUE,
-  enforced transactionally via a PostgreSQL advisory lock and a partial unique index.
+  enforced transactionally via pg_advisory_xact_lock, FOR UPDATE, and a partial unique index.
+- Every JWT carries `tv` (token_version). Changing owner credentials, resetting a
+  password, rejecting, or revoking/disabling an account increments token_version so
+  all existing sessions are immediately invalidated.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -26,7 +30,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 JWT_ALGORITHM = "HS256"
 DEFAULT_EXPIRE_MINUTES = 60
-PIPELINE_ACCESS_LOCK_ID = 94827165  # Arbitrary constant for pg_advisory_xact_lock
+PIPELINE_ACCESS_LOCK_ID = 94827165  # Constant for pg_advisory_xact_lock
+OWNER_RESET_LOCK_ID = 94827166      # Constant for owner upsert/reset lock
 
 bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -70,6 +75,7 @@ def init_user_db() -> None:
                 approval_status TEXT NOT NULL DEFAULT 'PENDING',
                 is_owner BOOLEAN NOT NULL DEFAULT FALSE,
                 can_trigger_pipeline BOOLEAN NOT NULL DEFAULT FALSE,
+                token_version INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )
@@ -82,6 +88,9 @@ def init_user_db() -> None:
         )
         conn.execute(
             "ALTER TABLE users ADD COLUMN IF NOT EXISTS can_trigger_pipeline BOOLEAN NOT NULL DEFAULT FALSE"
+        )
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 1"
         )
 
         # Backfill approval_status for pre-existing approved/owner rows safely
@@ -104,6 +113,12 @@ def init_user_db() -> None:
             CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique
             ON users (LOWER(email))
             WHERE email IS NOT NULL
+        """)
+        # Database-level guarantee: at most ONE project owner account
+        conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_single_owner
+            ON users (is_owner)
+            WHERE is_owner = TRUE
         """)
         # Database-level guarantee: at most ONE non-owner member can trigger pipelines
         conn.execute("""
@@ -130,6 +145,7 @@ def _serialize_user(row: dict) -> dict:
         "approval_status": approval_status,
         "is_owner": is_owner,
         "can_trigger_pipeline": can_trigger,
+        "token_version": int(row.get("token_version") or 1),
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
@@ -166,7 +182,7 @@ def get_user_by_identifier(identifier: str) -> Optional[dict]:
         row = conn.execute("""
             SELECT id, username, email, full_name, password_hash, role,
                    is_approved, approval_status, is_owner, can_trigger_pipeline,
-                   created_at, updated_at
+                   token_version, created_at, updated_at
             FROM users
             WHERE LOWER(email) = LOWER(%s)
                OR LOWER(username) = LOWER(%s)
@@ -181,7 +197,7 @@ def get_user_by_id(user_id: int) -> Optional[dict]:
         row = conn.execute("""
             SELECT id, username, email, full_name, password_hash, role,
                    is_approved, approval_status, is_owner, can_trigger_pipeline,
-                   created_at, updated_at
+                   token_version, created_at, updated_at
             FROM users WHERE id = %s
         """, (user_id,)).fetchone()
         return dict(row) if row else None
@@ -193,7 +209,7 @@ def list_all_users() -> list[dict]:
         rows = conn.execute("""
             SELECT id, username, email, full_name, role, is_approved,
                    approval_status, is_owner, can_trigger_pipeline,
-                   created_at, updated_at
+                   token_version, created_at, updated_at
             FROM users
             ORDER BY
                 is_owner DESC,
@@ -208,6 +224,77 @@ def list_all_users() -> list[dict]:
                 username ASC
         """).fetchall()
         return [_serialize_user(dict(row)) for row in rows]
+
+
+def reset_owner_account(
+    new_email: str,
+    new_password: str,
+    full_name: Optional[str] = None,
+) -> tuple[dict, str]:
+    """
+    Atomically replaces the existing project owner's email and password in Neon
+    PostgreSQL (or creates the owner if none exists yet).
+    - Never creates duplicate owner accounts.
+    - Never deletes other users or pending requests.
+    - Increments token_version so all prior owner JWTs are invalidated immediately.
+    Returns (serialized_owner, action) where action is 'updated' or 'created'.
+    """
+    init_user_db()
+    cleaned_email = _validate_email(new_email)
+    if len(new_password) < 10:
+        raise HTTPException(status_code=400, detail="Password must be at least 10 characters.")
+
+    now = datetime.now(timezone.utc).isoformat()
+    pw_hash = hash_password(new_password)
+
+    try:
+        with get_db() as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(%s)", (OWNER_RESET_LOCK_ID,))
+            existing_owner = conn.execute("""
+                SELECT id, full_name
+                FROM users
+                WHERE is_owner = TRUE
+                LIMIT 1
+                FOR UPDATE
+            """).fetchone()
+
+            if existing_owner:
+                name_val = (full_name or "").strip() or existing_owner.get("full_name") or "Project Owner"
+                conn.execute("""
+                    UPDATE users
+                    SET username = %s,
+                        email = %s,
+                        full_name = %s,
+                        password_hash = %s,
+                        role = 'admin',
+                        is_approved = TRUE,
+                        approval_status = 'APPROVED',
+                        can_trigger_pipeline = TRUE,
+                        token_version = COALESCE(token_version, 1) + 1,
+                        updated_at = %s
+                    WHERE id = %s
+                """, (cleaned_email, cleaned_email, name_val, pw_hash, now, existing_owner["id"]))
+                owner_id = existing_owner["id"]
+                action = "updated"
+            else:
+                name_val = (full_name or "").strip() or "Project Owner"
+                row = conn.execute("""
+                    INSERT INTO users
+                    (username, email, full_name, password_hash, role,
+                     is_approved, approval_status, is_owner, can_trigger_pipeline,
+                     token_version, created_at, updated_at)
+                    VALUES (%s, %s, %s, %s, 'admin', TRUE, 'APPROVED', TRUE, TRUE, 1, %s, %s)
+                    RETURNING id
+                """, (cleaned_email, cleaned_email, name_val, pw_hash, now, now)).fetchone()
+                owner_id = row["id"]
+                action = "created"
+    except UniqueViolation:
+        raise HTTPException(
+            status_code=409,
+            detail="That email address is already used by another account.",
+        )
+
+    return _serialize_user(get_user_by_id(owner_id)), action
 
 
 def register_pending_user(full_name: str, email: str, password: str) -> dict:
@@ -234,8 +321,8 @@ def register_pending_user(full_name: str, email: str, password: str) -> dict:
                 INSERT INTO users
                 (username, email, full_name, password_hash, role,
                  is_approved, approval_status, is_owner, can_trigger_pipeline,
-                 created_at, updated_at)
-                VALUES (%s, %s, %s, %s, 'user', FALSE, 'PENDING', FALSE, FALSE, %s, %s)
+                 token_version, created_at, updated_at)
+                VALUES (%s, %s, %s, %s, 'user', FALSE, 'PENDING', FALSE, FALSE, 1, %s, %s)
                 RETURNING id
             """, (cleaned_email, cleaned_email, cleaned_name, pw_hash, now, now)).fetchone()
             user_id = row["id"]
@@ -273,8 +360,8 @@ def create_approved_user(
                 INSERT INTO users
                 (username, email, full_name, password_hash, role,
                  is_approved, approval_status, is_owner, can_trigger_pipeline,
-                 created_at, updated_at)
-                VALUES (%s, %s, %s, %s, %s, TRUE, 'APPROVED', %s, %s, %s, %s)
+                 token_version, created_at, updated_at)
+                VALUES (%s, %s, %s, %s, %s, TRUE, 'APPROVED', %s, %s, 1, %s, %s)
                 RETURNING id
             """, (cleaned_email, cleaned_email, name_val, pw_hash, role, is_owner, can_trigger, now, now)).fetchone()
             user_id = row["id"]
@@ -317,6 +404,7 @@ def reject_user(user_id: int) -> dict:
                 approval_status = 'REJECTED',
                 can_trigger_pipeline = FALSE,
                 role = 'user',
+                token_version = COALESCE(token_version, 1) + 1,
                 updated_at = %s
             WHERE id = %s
         """, (now, user_id))
@@ -353,6 +441,7 @@ def set_user_active_status(user_id: int, is_approved: bool, actor_id: int) -> di
                     approval_status = %s,
                     can_trigger_pipeline = FALSE,
                     role = 'user',
+                    token_version = COALESCE(token_version, 1) + 1,
                     updated_at = %s
                 WHERE id = %s
             """, (next_status, now, user_id))
@@ -363,15 +452,15 @@ def set_user_active_status(user_id: int, is_approved: bool, actor_id: int) -> di
 def set_pipeline_trigger_access(user_id: int, enabled: bool) -> dict:
     """
     Grants or revokes pipeline-trigger permission for ONE approved non-owner member.
-    Uses a PostgreSQL transaction with pg_advisory_xact_lock + partial unique index
-    so concurrent requests can never grant trigger access to more than one member.
+    Uses a PostgreSQL transaction with pg_advisory_xact_lock + FOR UPDATE +
+    partial unique index so concurrent requests can never grant trigger access to
+    more than one member.
     """
     init_user_db()
     now = datetime.now(timezone.utc).isoformat()
 
     try:
         with get_db() as conn:
-            # Serialize all pipeline-access changes within this transaction
             conn.execute("SELECT pg_advisory_xact_lock(%s)", (PIPELINE_ACCESS_LOCK_ID,))
 
             target = conn.execute(
@@ -439,6 +528,7 @@ def set_pipeline_trigger_access(user_id: int, enabled: bool) -> dict:
                     UPDATE users
                     SET can_trigger_pipeline = FALSE,
                         role = 'user',
+                        token_version = COALESCE(token_version, 1) + 1,
                         updated_at = %s
                     WHERE id = %s
                     """,
@@ -465,7 +555,10 @@ def reset_user_password(user_id: int, temporary_password: str) -> dict:
 
     with get_db() as conn:
         conn.execute("""
-            UPDATE users SET password_hash = %s, updated_at = %s
+            UPDATE users
+            SET password_hash = %s,
+                token_version = COALESCE(token_version, 1) + 1,
+                updated_at = %s
             WHERE id = %s
         """, (pw_hash, now, user_id))
 
@@ -511,6 +604,7 @@ def create_access_token(user: dict) -> tuple[str, int]:
         "role": user["role"],
         "is_owner": bool(user["is_owner"]),
         "can_trigger_pipeline": bool(user["can_trigger_pipeline"]),
+        "tv": int(user.get("token_version") or 1),
         "iat": int(now.timestamp()),
         "exp": int(expires_at.timestamp()),
     }
@@ -548,6 +642,16 @@ def get_current_user(
     if not user:
         raise HTTPException(status_code=401, detail="User account no longer exists.")
 
+    # Verify token_version so reset/revoked credentials immediately invalidate old JWTs
+    token_tv = int(payload.get("tv") or 0)
+    current_tv = int(user.get("token_version") or 1)
+    if token_tv != current_tv:
+        raise HTTPException(
+            status_code=401,
+            detail="Session invalidated. Please sign in again.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     status_label = user.get("approval_status") or ("APPROVED" if user["is_approved"] else "DISABLED")
     if not user["is_approved"] or status_label != "APPROVED":
         raise HTTPException(status_code=403, detail="User account is not active.")
@@ -572,7 +676,7 @@ def require_pipeline_trigger_access(current_user: dict = Depends(get_current_use
         return current_user
     raise HTTPException(
         status_code=403,
-        detail="Only the project owner and the explicitly authorized member can trigger the pipeline.",
+        detail="Only the project owner and the explicitly authorized pipeline operator can trigger the pipeline.",
     )
 
 
